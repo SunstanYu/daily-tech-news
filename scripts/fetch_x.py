@@ -1,23 +1,25 @@
 """
-fetch_x.py — Fetch X/Twitter via TwitterAPI.io (advanced_search endpoint).
+fetch_x.py — Fetch X/Twitter via Sorsa or the legacy TwitterAPI.io endpoint.
 
 Current scope (this version):
   - following_stream: fetch ALL tweets from your subscribed handles within a
     configurable time window (default 24h). Handles are merged into ONE query
     via (from:a OR from:b ...) so it's a single paginated search, not one call
-    per user. Billing is per returned tweet, so a small daily volume is cheap.
+    per user. The configured page limit bounds requests per run.
 
   - keywords_stream: present but OUT OF SCOPE for now (hot ranking deferred).
     Left wired so enabling it later is trivial; disabled by default in config.
 
-API: GET https://api.twitterapi.io/twitter/tweet/advanced_search
+Set SORSA_API_KEY to use Sorsa for normal runs (metered per page).
+The legacy path and injected search functions use twitterapi.token_env.
+
+Legacy API: GET https://api.twitterapi.io/twitter/tweet/advanced_search
 Auth: header  X-API-Key: <token from env>
 Query: full X advanced-search expression, e.g.
     (from:sama OR from:ylecun) since:2026-06-24_00:00:00_UTC
 Pagination: response has `tweets` + `next_cursor`; loop until cursor empty.
 
-The HTTP call is isolated in `twitterapi_search` so tests can inject mock data.
-Token is read from the env var named in config (twitterapi.token_env). Never stored.
+Tests can inject a search function without sending live requests.
 """
 import os
 import sys
@@ -110,18 +112,33 @@ def twitterapi_search(token, query, cursor=None, timeout=30):
     return resp.json()
 
 
+def sorsa_search(token, query, cursor=None, timeout=30):
+    """One page of the following stream, newest first."""
+    body = {"query": query, "order": "latest"}
+    if cursor:
+        body["next_cursor"] = cursor
+    resp = requests.post(
+        "https://api.sorsa.io/v3/search-tweets",
+        headers={"ApiKey": token}, json=body, timeout=timeout, allow_redirects=False,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
 def _search_all_pages(token, query, max_pages, timeout, search_fn):
     """Paginate advanced_search until no cursor or max_pages reached."""
     tweets = []
     cursor = None
+    seen_cursors = set()
     for _ in range(max_pages):
         data = search_fn(token, query, cursor=cursor, timeout=timeout)
         page = data.get("tweets", []) or []
         tweets.extend(page)
         cursor = data.get("next_cursor")
         has_next = data.get("has_next_page", bool(cursor))
-        if not cursor or not has_next or not page:
+        if not cursor or not has_next or not page or cursor in seen_cursors:
             break
+        seen_cursors.add(cursor)
     return tweets
 
 
@@ -145,15 +162,15 @@ def _parse_created_at(raw):
 
 
 def normalize_tweet(raw, stream, source_label):
-    """Map a TwitterAPI.io tweet object into our common item shape."""
-    author_obj = raw.get("author") or {}
-    author = author_obj.get("userName") or author_obj.get("screen_name")
+    """Map a search result into our common item shape."""
+    author_obj = raw.get("author") or raw.get("user") or {}
+    author = author_obj.get("userName") or author_obj.get("screen_name") or author_obj.get("username")
     metrics = {
-        "like": raw.get("likeCount", raw.get("favorite_count", 0)),
+        "like": raw.get("likeCount", raw.get("favorite_count", raw.get("likes_count", 0))),
         "retweet": raw.get("retweetCount", raw.get("retweet_count", 0)),
         "reply": raw.get("replyCount", raw.get("reply_count", 0)),
         "quote": raw.get("quoteCount", raw.get("quote_count", 0)),
-        "view": raw.get("viewCount", 0),
+        "view": raw.get("viewCount", raw.get("view_count", 0)),
         "author_followers": author_obj.get("followers",
                                            author_obj.get("followers_count", 0)),
     }
@@ -185,7 +202,7 @@ def _within_window(raw, since_dt):
 
 # --- stream orchestration -----------------------------------------------------
 
-def fetch_following(cfg, search_fn=twitterapi_search):
+def fetch_following(cfg, search_fn=None):
     """
     Fetch all tweets from subscribed handles within the time window.
     Returns (items, report_entry).
@@ -200,7 +217,13 @@ def fetch_following(cfg, search_fn=twitterapi_search):
         return [], {"stream": "following_stream", "ok": True, "skipped": True,
                     "count": 0, "note": "no handles configured"}
 
-    token = os.environ.get(cfg["twitterapi"]["token_env"], "")
+    sorsa_key = os.environ.get("SORSA_API_KEY", "").strip()
+    if search_fn is None and sorsa_key:
+        search_fn, token = sorsa_search, sorsa_key
+    else:
+        if search_fn is None:
+            search_fn = twitterapi_search
+        token = os.environ.get(cfg["twitterapi"]["token_env"], "")
     if not token:
         return [], {"stream": "following_stream", "ok": False,
                     "error": "token env not set", "query": query}
@@ -222,7 +245,7 @@ def fetch_following(cfg, search_fn=twitterapi_search):
                     "error": f"{type(ex).__name__}: {ex}", "query": query}
 
 
-def fetch_all(cfg, search_fn=twitterapi_search):
+def fetch_all(cfg, search_fn=None):
     """Currently only the following stream is in scope."""
     items, report = [], []
     got, rep = fetch_following(cfg, search_fn=search_fn)
